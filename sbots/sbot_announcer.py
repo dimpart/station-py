@@ -85,6 +85,22 @@ class PushCommandProcessor(BaseCommandProcessor, Logging):
             return []
         else:
             self.info('push %d item(s) from station: %s.', len(items), sid)
+        # drop expired items (e.g. VoMP dial expires 45s after signaling)
+        now = time.time()
+        valid = []
+        for item in items:
+            expiration = item.info.expiration
+            if expiration is not None and expiration <= now:
+                self.warning('drop expired push item: receiver=%s, expiration=%s', item.receiver, expiration)
+            else:
+                valid.append(item)
+        if len(valid) == 0:
+            return []
+        if len(valid) < len(items):
+            command = PushCommand(items=valid)
+            if sid is not None:
+                command['MTA'] = sid
+            content = command
         # add push task
         pnc = PushNotificationClient()
         pnc.add_task(content=content)

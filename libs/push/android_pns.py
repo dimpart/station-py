@@ -8,6 +8,9 @@
     A service for pushing notification to offline device
 """
 
+import json
+from datetime import timedelta
+
 import firebase_admin
 from firebase_admin import credentials
 from firebase_admin import messaging
@@ -87,6 +90,38 @@ class AndroidPushNotificationService(PushNotificationService, Logging):
         self.info('message "%s" sent, respond: %s', title, responses)
         return responses
 
+    @staticmethod
+    def _normalize_data(custom: dict) -> dict:
+        data = {}
+        for key, value in custom.items():
+            if value is None:
+                continue
+            if isinstance(value, str):
+                data[str(key)] = value
+            elif isinstance(value, (dict, list, tuple)):
+                data[str(key)] = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+            elif isinstance(value, bool):
+                data[str(key)] = 'true' if value else 'false'
+            else:
+                data[str(key)] = str(value)
+        return data
+
+    def send_data_message(self, data: dict, ttl: int, token: str):
+        try:
+            if not self._check_ready():
+                self.error('FCM client not ready')
+                return None
+            if ttl is not None and ttl <= 0:
+                self.warning('data message expired, skip it')
+                return None
+            config = messaging.AndroidConfig(priority='high')
+            if ttl is not None:
+                config = messaging.AndroidConfig(priority='high', ttl=timedelta(seconds=ttl))
+            message = messaging.Message(data=data, android=config, token=token)
+            return messaging.send(message)
+        except Exception as error:
+            self.error('failed to push data message: %s, error: %s', data, error)
+
     #
     #   PushService
     #
@@ -110,5 +145,18 @@ class AndroidPushNotificationService(PushNotificationService, Logging):
             self.warning('C2DM channel not support yet: %s, %s', channel, receiver)
             return False
         token = device.token
+        # VoMP push: data-only high priority message, client builds the notification
+        if aps.data_only:
+            expiration = aps.expiration
+            ttl = None
+            if expiration is not None:
+                ttl = int(expiration - DateTime.current_timestamp())
+                if ttl <= 0:
+                    self.warning('VoMP push expired: %s, expiration=%s', receiver, expiration)
+                    return False
+            data = self._normalize_data(custom=aps.custom)
+            res = self.send_data_message(data=data, ttl=ttl, token=token)
+            self.info('data message sent for %s, respond: %s', receiver, res)
+            return res is not None
         res = self.send_message(title=title, body=content, image=image, badge=badge, sound=sound, token=token)
         return res is not None

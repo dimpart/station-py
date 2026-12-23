@@ -136,10 +136,16 @@ class PushNotificationClient(Runner, Logging):
         else:
             self.info('processing push task with %d item(s): %s', len(array), task)
         sid = task.get_str(key='MTA')
+        now = DateTime.current_timestamp()
         # push items
         for item in array:
             try:
-                await self.__push(aps=item.info, receiver=item.receiver, mta=sid)
+                aps = item.info
+                expiration = aps.expiration
+                if expiration is not None and expiration <= now:
+                    self.warning('push item expired, drop it: receiver=%s, expiration=%s', item.receiver, expiration)
+                    continue
+                await self.__push(aps=aps, receiver=item.receiver, mta=sid)
             except Exception as error:
                 self.error('push error: %s, item: %s', error, item)
         return True
@@ -150,6 +156,7 @@ class PushNotificationClient(Runner, Logging):
         self.info('got %d device token(s) for user %s: "%s", badge: %d', cnt, receiver, aps.title, aps.badge)
         if cnt == 0:
             return False
+        success = 0
         i = 0
         for item in devices:
             i += 1
@@ -178,7 +185,8 @@ class PushNotificationClient(Runner, Logging):
             if pns is None:
                 self.error('push service not found: %s (%s)', receiver, platform)
             elif await pns.push_notification(aps=aps, device=item, receiver=receiver):
-                self.info('push notification success: %s (%s), MTA: %s.', receiver, platform, mta)
-                return True
+                success += 1
+                self.info('[%d/%d] push notification success: %s (%s), MTA: %s.', i, cnt, receiver, platform, mta)
             else:
-                self.error('push notification error: %s (%s), MTA: %s', receiver, platform, mta)
+                self.error('[%d/%d] push notification error: %s (%s), MTA: %s', i, cnt, receiver, platform, mta)
+        return success > 0

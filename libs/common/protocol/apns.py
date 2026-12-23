@@ -49,12 +49,21 @@
                 "subtitle" : "{SUBTITLE}",
                 "body"     : "{CONTENT}",
                 "image"    : "{URL}"
-            }
+            },
+
+            // VoMP offline call notification (OPTIONAL)
+            "thread-id"         : "{THREAD_ID}",
+            "content-available" : true,
+            "custom"            : { ... },   // top-level keys for APNs / FCM data
+            "priority"          : 10,        // APNs priority
+            "expiration"        : 1234567890,// APNs expiration / FCM TTL deadline
+            "collapse-id"       : "{COLLAPSE_ID}",
+            "data-only"         : true       // FCM data-only message
         }
     }
 """
 
-from typing import Optional, Any, List
+from typing import Optional, Any, List, Dict
 
 from dimples import Dictionary
 from dimples import ID, BaseCommand
@@ -183,6 +192,39 @@ class PushInfo(Dictionary):
     def category(self) -> Optional[str]:
         return self.get_str(key='category', default=None)
 
+    @property
+    def content_available(self) -> bool:
+        return self.get_bool(key='content-available', default=False) is True
+
+    @property
+    def thread_id(self) -> Optional[str]:
+        return self.get_str(key='thread-id', default=None)
+
+    @property
+    def custom(self) -> Dict[str, Any]:
+        value = self.get('custom')
+        if isinstance(value, dict):
+            return value
+        elif hasattr(value, 'to_map'):
+            return value.to_map()
+        return {}
+
+    @property
+    def priority(self) -> Optional[int]:
+        return self.get_int(key='priority', default=None)
+
+    @property
+    def expiration(self) -> Optional[int]:
+        return self.get_int(key='expiration', default=None)
+
+    @property
+    def collapse_id(self) -> Optional[str]:
+        return self.get_str(key='collapse-id', default=None)
+
+    @property
+    def data_only(self) -> bool:
+        return self.get_bool(key='data-only', default=False) is True
+
     #
     #   Factory methods
     #
@@ -201,6 +243,37 @@ class PushInfo(Dictionary):
         return cls(dictionary=info)
 
     @classmethod
+    def create_vomp(cls, custom: Dict[str, Any], title: Optional[str] = None,
+                    content: Optional[str] = None, sound: str = None,
+                    category: str = None, thread_id: str = None,
+                    content_available: bool = False, priority: int = None,
+                    expiration: int = None, collapse_id: str = None,
+                    data_only: bool = False):  # -> PushInfo:
+        info = {}
+        if title is not None or content is not None:
+            alert = PushAlert.create(title=title, body=content or '')
+            info['alert'] = alert.to_map()
+        if sound is not None:
+            info['sound'] = sound
+        if category is not None:
+            info['category'] = category
+        if thread_id is not None:
+            info['thread-id'] = thread_id
+        if content_available:
+            info['content-available'] = True
+        if custom is not None and len(custom) > 0:
+            info['custom'] = custom
+        if priority is not None:
+            info['priority'] = priority
+        if expiration is not None:
+            info['expiration'] = expiration
+        if collapse_id is not None:
+            info['collapse-id'] = collapse_id
+        if data_only:
+            info['data-only'] = True
+        return cls(dictionary=info)
+
+    @classmethod
     def parse(cls, info: Any):  # -> Optional[PushInfo]:
         if info is None:
             return None
@@ -212,6 +285,9 @@ class PushInfo(Dictionary):
             return cls(dictionary=info)
         content = info.get('content')
         if isinstance(content, str):
+            return cls(dictionary=info)
+        # VoMP silent push: content-available + custom keys, without alert
+        if 'custom' in info or 'content-available' in info:
             return cls(dictionary=info)
 
 
@@ -264,6 +340,24 @@ class PushItem(Dictionary):
                image: str = None, sound: str = None, badge: int = 0):  # -> PushItem:
         alert = PushAlert.create(title=title, body=content, image=image)
         aps = PushInfo.create(alert=alert, sound=sound, badge=badge)
+        item = {
+            'receiver': str(receiver),
+            'aps': aps.to_map(),
+        }
+        return cls(dictionary=item, receiver=receiver, aps=aps)
+
+    @classmethod
+    def create_vomp(cls, receiver: ID, custom: Dict[str, Any],
+                    title: Optional[str] = None, content: Optional[str] = None,
+                    sound: str = None, category: str = None, thread_id: str = None,
+                    content_available: bool = False, priority: int = None,
+                    expiration: int = None, collapse_id: str = None,
+                    data_only: bool = False):  # -> PushItem:
+        aps = PushInfo.create_vomp(custom=custom, title=title, content=content,
+                                   sound=sound, category=category, thread_id=thread_id,
+                                   content_available=content_available, priority=priority,
+                                   expiration=expiration, collapse_id=collapse_id,
+                                   data_only=data_only)
         item = {
             'receiver': str(receiver),
             'aps': aps.to_map(),

@@ -129,11 +129,28 @@ class ApplePushNotificationService(PushNotificationService, Logging):
         title = aps.title
         content = aps.content
         image = aps.image
-        badge = aps.badge
+        badge = aps.get_int(key='badge', default=None)
         sound = aps.sound
-        # 2. send
-        alert = PayloadAlert(title=title, body=content, launch_image=image)
-        payload = Payload(alert=alert, badge=badge, sound=sound)
+        category = aps.category
+        thread_id = aps.thread_id
+        content_available = aps.content_available
+        custom = aps.custom
+        priority = NotificationPriority.Immediate
+        p = aps.priority
+        if p is not None:
+            try:
+                priority = NotificationPriority(str(p))
+            except ValueError:
+                self.warning('unknown APNs priority: %s', p)
+        expiration = aps.expiration
+        collapse_id = aps.collapse_id
+        # 2. build APNs payload
+        alert = None
+        if aps.alert is not None or title is not None or len(content) > 0:
+            alert = PayloadAlert(title=title, body=content, launch_image=image)
+        payload = Payload(alert=alert, badge=badge, sound=sound, category=category,
+                          custom=custom if len(custom) > 0 else None,
+                          thread_id=thread_id, content_available=content_available)
         self.info('sending notification for %s (%s) to ios device: %s', receiver, content, device)
         # check for iOS platform
         platform = device.platform
@@ -148,7 +165,8 @@ class ApplePushNotificationService(PushNotificationService, Logging):
         if sandbox is None:
             sandbox = self.use_sandbox
         # first try
-        result = self.send_notification(notification=payload, token_hex=token, topic=topic, sandbox=sandbox)
+        result = self.send_notification(notification=payload, token_hex=token, topic=topic, sandbox=sandbox,
+                                        priority=priority, expiration=expiration, collapse_id=collapse_id)
         if result == -503:  # Service Unavailable
             # connection failed
             return False
@@ -160,7 +178,8 @@ class ApplePushNotificationService(PushNotificationService, Logging):
             else:
                 self.__client_prod = None
             # try again
-            result = self.send_notification(notification=payload, token_hex=token, topic=topic, sandbox=sandbox)
+            result = self.send_notification(notification=payload, token_hex=token, topic=topic, sandbox=sandbox,
+                                            priority=priority, expiration=expiration, collapse_id=collapse_id)
         if result == 200:  # OK
-            self.info('notification sent for %s, badge=%d', receiver, badge)
+            self.info('notification sent for %s, badge=%s', receiver, badge)
             return True

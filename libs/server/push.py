@@ -31,6 +31,7 @@
     ~~~~~~~~~~~~~~~~~~~~~~~~~
 """
 
+import json
 import time
 from typing import Optional, Tuple, List
 
@@ -53,6 +54,14 @@ from .push_intl import PushTmpl
 class DefaultPushService(PushService, Logging):
 
     MESSAGE_EXPIRES = 128
+
+    # VoMP signaling push (offline incoming call)
+    VOMP_APP = 'chat.dim.telecon'
+    VOMP_MOD = 'vomp'
+    VOMP_ACT_DIAL = 'dial'
+    VOMP_ACT_UPDATE = 'update'
+    VOMP_RINGTONE = 'ringtone_call.caf'
+    VOMP_CATEGORY = 'VOMP_INCOMING_CALL'
 
     def __init__(self, facebook: CommonFacebook, emitter: ServerEmitter):
         super().__init__()
@@ -108,7 +117,10 @@ class DefaultPushService(PushService, Logging):
                                   % (env.sender, msg.receiver, env.group, env.type))
                     continue
                 # build push item for message
-                pi = await self.__build_push_item(msg=msg, badge_keeper=badge_keeper)
+                if self._is_vomp_message(msg=msg):
+                    pi = await self.__build_vomp_push_item(msg=msg)
+                else:
+                    pi = await self.__build_push_item(msg=msg, badge_keeper=badge_keeper)
                 if pi is not None:
                     items.append(pi)
             if len(items) > 0:
@@ -144,6 +156,115 @@ class DefaultPushService(PushService, Logging):
         avatar = await self._get_image(identifier=sender)
         # OK
         return PushItem.create(receiver=receiver, title=title, content=text, image=avatar, badge=badge)
+
+    # noinspection PyMethodMayBeStatic
+    def _is_vomp_message(self, msg: ReliableMessage) -> bool:
+        """ Check whether the reliable message is a VoMP signaling """
+        act = msg.get_str(key='act')
+        if act is None or len(act) == 0:
+            return False
+        app = msg.get_str(key='app')
+        mod = msg.get_str(key='mod')
+        if app is not None or mod is not None:
+            return app == self.VOMP_APP and mod == self.VOMP_MOD
+        # old clients may expose only the message type
+        env = self._origin_envelope(msg=msg)
+        return str(env.type) in ('132', '134')
+
+    @staticmethod
+    def _serialize_members(value) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (list, tuple)):
+            array = [str(item) for item in value]
+            return json.dumps(array, ensure_ascii=False, separators=(',', ':'))
+        return str(value)
+
+    @staticmethod
+    def _collapse_id(meeting: str) -> str:
+        """ Build a short APNs collapse id from the VoMP meeting ID """
+        pos = meeting.find('@')
+        if pos >= 0 and pos + 1 < len(meeting):
+            text = meeting[pos + 1:]
+        else:
+            text = meeting
+        # APNs requires 'apns-collapse-id' no longer than 64 bytes
+        return text[:64]
+
+    async def __build_vomp_push_item(self, msg: ReliableMessage) -> Optional[PushItem]:
+        """ Build a VoMP call notification or a silent cancel notification """
+        env = self._origin_envelope(msg=msg)
+        sender = MessageUtils.real_sender(msg=msg)
+        receiver = MessageUtils.real_receiver(msg=msg)
+        act = msg.get_str(key='act')
+        if act is None or len(act) == 0 or act == self.VOMP_ACT_UPDATE:
+            # VoMP 'update' is a NAT refresh, not a terminal signaling
+            return None
+        app = msg.get_str(key='app') or self.VOMP_APP
+        mod = msg.get_str(key='mod') or self.VOMP_MOD
+        now = time.time()
+        when = msg.time
+        if when is None:
+            when = now
+        meeting = msg.get_str(key='meeting')
+        if meeting is None or len(meeting) == 0:
+            self.warning(msg='drop VoMP %s without meeting: %s -> %s' % (act, sender, receiver))
+            return None
+        sender_str = str(sender.without_terminal())
+        custom = {
+            'app': app,
+            'mod': mod,
+            'act': act,
+            'meeting': meeting,
+            'sender': sender_str,
+            'time': '%.3f' % float(when),
+        }
+        # optional fields exposed by the client
+        sn = msg.get('sn')
+        if sn is not None:
+            custom['sn'] = str(sn)
+        members = msg.get('members')
+        if members is not None:
+            custom['members'] = self._serialize_members(value=members)
+        call_type = msg.get_str(key='call_type')
+        if act == self.VOMP_ACT_DIAL:
+            if call_type is None or len(call_type) == 0:
+                call_type = 'video' if str(env.type) == '134' else 'voice'
+        if call_type is not None and len(call_type) > 0:
+            custom['call_type'] = call_type
+        name = msg.get_str(key='name')
+        if act == self.VOMP_ACT_DIAL:
+            if name is None or len(name) == 0:
+                name = await self.__facebook.get_name(identifier=sender)
+            if name is not None and len(name) > 0:
+                custom['name'] = name
+            # keep the same expiration window as ordinary messages
+            expiration = int(when + self.MESSAGE_EXPIRES)
+            if expiration <= now:
+                self.warning(msg='drop expired VoMP dial: %s -> %s, time: %s' % (sender, receiver, when))
+                return None
+            title = name if (name is not None and len(name) > 0) else sender_str
+            if call_type is not None and call_type.lower() == 'video':
+                body = 'Incoming video call'
+            else:
+                body = 'Incoming voice call'
+            return PushItem.create_vomp(receiver=receiver, custom=custom,
+                                        title=title, content=body,
+                                        sound=self.VOMP_RINGTONE,
+                                        category=self.VOMP_CATEGORY,
+                                        thread_id=meeting,
+                                        priority=10, expiration=expiration,
+                                        collapse_id=self._collapse_id(meeting=meeting), data_only=True)
+        # any other terminal signaling removes the incoming call notification
+        if name is not None and len(name) > 0:
+            custom['name'] = name
+        expiration = int(when + self.MESSAGE_EXPIRES)
+        if expiration <= now:
+            self.warning(msg='drop expired VoMP %s: %s -> %s, time: %s' % (act, sender, receiver, when))
+            return None
+        return PushItem.create_vomp(receiver=receiver, custom=custom,
+                                    content_available=True, priority=5,
+                                    expiration=expiration, data_only=True)
 
     # noinspection PyMethodMayBeStatic
     def _origin_envelope(self, msg: ReliableMessage) -> Envelope:
